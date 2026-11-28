@@ -660,13 +660,19 @@ async function rightsOf(resource) {
 
 async function markUnavailableTracks(tracks) {
   if (!signedIn() || !tracks?.length) return tracks;
-  const mine = await cloudHashes();
+  const mine = await cloudSongs();
 
   const groups = new Map();
   for (const track of tracks) {
     const id = parseId(track.id);
     const hash = id.hash.toLowerCase();
-    if (!/^[0-9a-f]{32}$/.test(hash) || String(track.id).endsWith(CLOUD_TAG) || mine.has(hash)) continue;
+    if (mine.has(hash)) {
+      // Plays from the cloud drive; a bare row (added by hash) takes the drive's name.
+      const c = mine.get(hash);
+      if (!track.artists?.length && (!track.name || track.name.toLowerCase() === hash)) Object.assign(track, c);
+      continue;
+    }
+    if (!/^[0-9a-f]{32}$/.test(hash) || String(track.id).endsWith(CLOUD_TAG)) continue;
     const group = groups.get(hash);
     if (!group) groups.set(hash, { album: id.album, tracks: [track] });
     else if (group.album === id.album) group.tracks.push(track);
@@ -1809,6 +1815,14 @@ const QUALITY = { standard: ["128"], high: ["320", "128"], lossless: ["high", "f
 export async function stream({ id, quality }) {
   if (String(id).endsWith(CLOUD_TAG)) return cloudStream(String(id));
   const p = parseId(id);
+  // A song in the listener's cloud drive, found in 我喜欢 or another list under
+  // its plain id, plays from the drive: the same hash is the same file, and
+  // the regular service often refuses it.
+  if (signedIn() && (await cloudSongs()).has(p.hash.toLowerCase())) {
+    try {
+      return await cloudStream(String(id) + CLOUD_TAG);
+    } catch {} // else try the regular service
+  }
   const a = auth();
   let lastErr;
   for (const q of QUALITY[quality] || QUALITY.high) {
@@ -1845,9 +1859,6 @@ export async function stream({ id, quality }) {
       size: Number(d.fileSize || d.filesize || 0) || undefined,
     };
   }
-  // A song the listener uploaded plays from their cloud drive, even when it
-  // sits in 我喜欢 or another list under its plain id.
-  if (signedIn() && (await cloudHashes()).has(p.hash.toLowerCase())) return cloudStream(String(id) + CLOUD_TAG);
   if (lastErr && lastErr.code) throw lastErr;
   throw fail("unavailable", signedIn() ? t("Kugou won't play this one: VIP or copyright") : t("Sign in to play this"));
 }
@@ -2148,26 +2159,29 @@ async function cloudDrive() {
   return all;
 }
 
-// The hashes of the listener's cloud drive, so its songs found in other lists
-// aren't greyed out and play from the drive. Kept half an hour; empty when
-// the drive can't be read.
+// The listener's cloud drive by hash (name, artists, duration), so its songs
+// found in other lists aren't greyed out and play from the drive. Kept half an
+// hour; empty when the drive can't be read.
 let cloudKnown = null;
-async function cloudHashes() {
+async function cloudSongs() {
   const a = auth();
-  if (!a.userid) return new Set();
+  if (!a.userid) return new Map();
   if (!cloudKnown) {
-    const kept = store.get("cloudHashes", null);
-    if (kept && kept.user === a.userid) cloudKnown = { at: kept.at, user: kept.user, set: new Set(kept.hashes) };
+    const kept = store.get("cloudSongs", null);
+    if (kept && kept.user === a.userid && Array.isArray(kept.songs)) cloudKnown = { at: kept.at, user: kept.user, map: new Map(kept.songs) };
   }
-  if (cloudKnown && cloudKnown.user === a.userid && Date.now() - cloudKnown.at < RIGHTS_TTL) return cloudKnown.set;
+  if (cloudKnown && cloudKnown.user === a.userid && Date.now() - cloudKnown.at < RIGHTS_TTL) return cloudKnown.map;
   try {
-    const hashes = (await cloudDrive()).map((tr) => parseId(tr.id.slice(0, -CLOUD_TAG.length)).hash.toLowerCase());
-    cloudKnown = { at: Date.now(), user: a.userid, set: new Set(hashes) };
-    store.set("cloudHashes", { at: cloudKnown.at, user: a.userid, hashes });
+    const songs = (await cloudDrive()).map((tr) => [
+      parseId(tr.id.slice(0, -CLOUD_TAG.length)).hash.toLowerCase(),
+      { name: tr.name, artists: tr.artists, duration: tr.duration },
+    ]);
+    cloudKnown = { at: Date.now(), user: a.userid, map: new Map(songs) };
+    store.set("cloudSongs", { at: cloudKnown.at, user: a.userid, songs });
   } catch {
-    return cloudKnown?.user === a.userid ? cloudKnown.set : new Set();
+    return cloudKnown?.user === a.userid ? cloudKnown.map : new Map();
   }
-  return cloudKnown.set;
+  return cloudKnown.map;
 }
 
 async function cloudStream(id) {
