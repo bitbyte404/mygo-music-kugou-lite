@@ -660,12 +660,13 @@ async function rightsOf(resource) {
 
 async function markUnavailableTracks(tracks) {
   if (!signedIn() || !tracks?.length) return tracks;
+  const mine = await cloudHashes();
 
   const groups = new Map();
   for (const track of tracks) {
     const id = parseId(track.id);
     const hash = id.hash.toLowerCase();
-    if (!/^[0-9a-f]{32}$/.test(hash) || String(track.id).endsWith(CLOUD_TAG)) continue;
+    if (!/^[0-9a-f]{32}$/.test(hash) || String(track.id).endsWith(CLOUD_TAG) || mine.has(hash)) continue;
     const group = groups.get(hash);
     if (!group) groups.set(hash, { album: id.album, tracks: [track] });
     else if (group.album === id.album) group.tracks.push(track);
@@ -1844,6 +1845,9 @@ export async function stream({ id, quality }) {
       size: Number(d.fileSize || d.filesize || 0) || undefined,
     };
   }
+  // A song the listener uploaded plays from their cloud drive, even when it
+  // sits in 我喜欢 or another list under its plain id.
+  if (signedIn() && (await cloudHashes()).has(p.hash.toLowerCase())) return cloudStream(String(id) + CLOUD_TAG);
   if (lastErr && lastErr.code) throw lastErr;
   throw fail("unavailable", signedIn() ? t("Kugou won't play this one: VIP or copyright") : t("Sign in to play this"));
 }
@@ -2142,6 +2146,28 @@ async function cloudDrive() {
     if (items.length < 100 || (total && all.length >= total)) break;
   }
   return all;
+}
+
+// The hashes of the listener's cloud drive, so its songs found in other lists
+// aren't greyed out and play from the drive. Kept half an hour; empty when
+// the drive can't be read.
+let cloudKnown = null;
+async function cloudHashes() {
+  const a = auth();
+  if (!a.userid) return new Set();
+  if (!cloudKnown) {
+    const kept = store.get("cloudHashes", null);
+    if (kept && kept.user === a.userid) cloudKnown = { at: kept.at, user: kept.user, set: new Set(kept.hashes) };
+  }
+  if (cloudKnown && cloudKnown.user === a.userid && Date.now() - cloudKnown.at < RIGHTS_TTL) return cloudKnown.set;
+  try {
+    const hashes = (await cloudDrive()).map((tr) => parseId(tr.id.slice(0, -CLOUD_TAG.length)).hash.toLowerCase());
+    cloudKnown = { at: Date.now(), user: a.userid, set: new Set(hashes) };
+    store.set("cloudHashes", { at: cloudKnown.at, user: a.userid, hashes });
+  } catch {
+    return cloudKnown?.user === a.userid ? cloudKnown.set : new Set();
+  }
+  return cloudKnown.set;
 }
 
 async function cloudStream(id) {
